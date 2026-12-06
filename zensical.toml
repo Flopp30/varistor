@@ -1,0 +1,67 @@
+# Documentation in en; the other language: zensical.ru.toml
+[project]
+site_name = "varistor"
+site_description = "Composable resilience policies for Python"
+site_url = "https://flopp30.github.io/varistor/"
+repo_url = "https://github.com/Flopp30/varistor"
+repo_name = "Flopp30/varistor"
+docs_dir = "docs/en"
+site_dir = "site"
+nav = [
+  { "Getting started" = "index.md" },
+  { "Policies" = [
+    { "Retry" = "policies/retry.md" },
+    { "Circuit breaker" = "policies/circuit-breaker.md" },
+    { "Rate limiter" = "policies/rate-limiter.md" },
+    { "Bulkhead" = "policies/bulkhead.md" },
+    { "Timeout" = "policies/timeout.md" },
+    { "Hedge" = "policies/hedge.md" },
+    { "Cache" = "policies/cache.md" },
+    { "Fallback" = "policies/fallback.md" },
+  ] },
+  { "Guides" = [
+    { "Middleware" = "guides/middleware.md" },
+    { "Events" = "guides/events.md" },
+    { "Testing" = "guides/testing.md" },
+  ] },
+  { "Integrations" = [
+    { "Redis" = "integrations/redis.md" },
+    { "Sentry" = "integrations/sentry.md" },
+    { "Prometheus" = "integrations/prometheus.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.sections",
+  "navigation.top",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[project.extra]
+alternate = [
+  { name = "English", link = "/varistor/", lang = "en" },
+  { name = "Русский", link = "/varistor/ru/", lang = "ru" },
+]
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+pymdownx.details = {}
+pymdownx.highlight = {}
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true
+toc.permalink = true
