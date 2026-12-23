@@ -1,5 +1,6 @@
 """CircuitBreaker: stop calling a failing resource for a while."""
 
+import dataclasses
 import time
 import typing as t
 
@@ -52,6 +53,7 @@ class BaseCircuitBreaker:
         trip: Trip | None,
         recovery_time: float,
         half_open_calls: int,
+        probe_timeout: float,
         when_storage_down: WhenStorageDown,
         events: Events | None,
         on_open: Listener[CircuitOpened] | None,
@@ -64,6 +66,8 @@ class BaseCircuitBreaker:
             raise ValueError(f'recovery_time must be positive, got {recovery_time}')
         if half_open_calls < 1:
             raise ValueError(f'half_open_calls must be at least 1, got {half_open_calls}')
+        if probe_timeout <= 0:
+            raise ValueError(f'probe_timeout must be positive, got {probe_timeout}')
         if when_storage_down not in t.get_args(WhenStorageDown):
             raise ValueError(
                 f"when_storage_down must be 'local', 'allow' or 'reject', got {when_storage_down!r}"
@@ -74,6 +78,7 @@ class BaseCircuitBreaker:
             trip=DEFAULT_TRIP if trip is None else trip,
             recovery_time=recovery_time,
             half_open_calls=half_open_calls,
+            probe_timeout=probe_timeout,
         )
         self.when_storage_down = when_storage_down
         self.events = events
@@ -188,11 +193,10 @@ class BaseCircuitBreakerExecutor(t.Generic[B]):
             duration,
         )
 
-    def _storage_answered(self, ctx: BaseContext) -> None:
-        """End the outage; only for `circuit_acquire`: a record may not reach the storage."""
+    def _storage_answered(self, ctx: BaseContext, permit: Permit) -> Permit:
         policy = self._policy
         if not policy._storage_down:
-            return
+            return permit
         policy._storage_down = False
         policy._local = MemoryCircuitBreakerStorage()  # the next outage starts closed
         notify(
@@ -202,6 +206,18 @@ class BaseCircuitBreakerExecutor(t.Generic[B]):
             events=policy.events,
             callback=None,
         )
+        transition = permit.transition
+        if transition is None:
+            if permit.state is None or permit.state == policy.state:
+                return permit
+            transition = Transition(
+                state=permit.state,
+                reason='storage_recovered',
+                origin='remote',
+            )
+        elif transition.origin == 'remote' and transition.state == policy.state:
+            transition = None
+        return dataclasses.replace(permit, transition=transition)
 
     def _storage_failed(self, ctx: BaseContext, exc: Exception) -> None:
         policy = self._policy

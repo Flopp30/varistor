@@ -48,6 +48,7 @@ TransitionReason: t.TypeAlias = t.Literal[
     'isolated',  # → open by `isolate()`; stays open until `reset()`
     'reset',  # → closed by `reset()`
     'expired',  # → closed: the key of a shared circuit expired, seen by another process
+    'storage_recovered',  # the storage answers again and its circuit is in another state
 ]
 
 Listener: t.TypeAlias = Callable[[E], None]

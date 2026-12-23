@@ -59,7 +59,9 @@ The timeout is short on purpose: a hung Redis must not hang the calls it protect
 | Cache | `{prefix}:cache:{operation}:{key}`, `{prefix}:cache:{key}` for a key function, and `{prefix}:cache-generation` |
 
 The storage never scans keys. Keys expire by themselves: results with their `ttl`, circuits and
-limits when they are not used. An isolated circuit stays until `reset()`.
+limits when they are not used. An isolated circuit stays until `reset()`. A circuit nobody calls
+expires after twice its `recovery_time` or `probe_timeout`, whichever is longer, and at least the
+longest window of `trip`; an expired circuit is closed.
 
 ## Circuit breaker
 
@@ -116,6 +118,6 @@ they expire with their own `ttl`.
 
 | Policy | Behaviour |
 |---|---|
-| Circuit breaker | by `when_storage_down`: counts in memory (`'local'`, the default), lets every call through (`'allow'`) or rejects every call (`'reject'`); emits `CircuitStorageFailed` and `CircuitStorageRecovered` |
+| Circuit breaker | by `when_storage_down`: counts in memory (`'local'`, the default), lets every call through (`'allow'`) or rejects every call (`'reject'`); emits `CircuitStorageFailed` and `CircuitStorageRecovered`, then the state of the circuit in Redis if it differs |
 | Cache | the call goes on: a read is a miss, a write is skipped, `CacheStorageFailed` is emitted; `invalidate` and `clear` raise |
 | Rate limiter | by `when_storage_down`, as the circuit breaker; emits `RateLimiterStorageFailed` and `RateLimiterStorageRecovered` |

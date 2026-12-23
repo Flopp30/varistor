@@ -15,6 +15,7 @@ from varistor._internal.circuit import CircuitSettings, Permit
 from varistor.errors import VaristorCircuitOpenError, VaristorStorageUnavailableError
 from varistor.events import (
     CallRejected,
+    CircuitClosed,
     CircuitOpened,
     CircuitStorageFailed,
     CircuitStorageRecovered,
@@ -258,7 +259,7 @@ def test_kept_permit_is_not_an_answer_of_redis() -> None:
         evalsha.side_effect = [CLOSED_REPLY]
         with pytest.raises(TimeoutError):
             pipeline.call(service)
-    assert [type(e) for e in received] == [CircuitStorageRecovered]
+    assert [type(e) for e in received] == [CircuitStorageRecovered, CircuitClosed]
 
 
 async def test_async_kept_permit_is_not_an_answer_of_redis() -> None:
@@ -294,4 +295,4 @@ async def test_async_kept_permit_is_not_an_answer_of_redis() -> None:
             evalsha.side_effect = [CLOSED_REPLY]
             with pytest.raises(TimeoutError):
                 await pipeline.call(service)
-    assert [type(e) for e in received] == [CircuitStorageRecovered]
+    assert [type(e) for e in received] == [CircuitStorageRecovered, CircuitClosed]

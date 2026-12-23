@@ -60,7 +60,9 @@ cache = aio.Cache(ttl=300, storage=storage)
 | Cache | `{prefix}:cache:{operation}:{key}`, `{prefix}:cache:{key}` для ключа-функции и `{prefix}:cache-generation` |
 
 Хранилище никогда не обходит ключи. Ключи истекают сами: результаты — по своему `ttl`, circuit и
-лимиты — когда ими не пользуются. Изолированный circuit остаётся до `reset()`.
+лимиты — когда ими не пользуются. Изолированный circuit остаётся до `reset()`. Circuit, который
+никто не вызывает, истекает через удвоенный `recovery_time` или `probe_timeout`, смотря что больше,
+но не раньше самого длинного окна `trip`; истёкший circuit закрыт.
 
 ## Circuit breaker
 
@@ -118,6 +120,6 @@ storage = redis_storage.RedisStorage(
 
 | Политика | Поведение |
 |---|---|
-| Circuit breaker | по `when_storage_down`: ведёт circuit в памяти процесса (`'local'`, по умолчанию), пропускает все вызовы (`'allow'`) или отклоняет все вызовы (`'reject'`); отправляет `CircuitStorageFailed` и `CircuitStorageRecovered` |
+| Circuit breaker | по `when_storage_down`: ведёт circuit в памяти процесса (`'local'`, по умолчанию), пропускает все вызовы (`'allow'`) или отклоняет все вызовы (`'reject'`); отправляет `CircuitStorageFailed` и `CircuitStorageRecovered`, затем состояние circuit в Redis, если оно другое |
 | Cache | вызов продолжается: чтение — промах, запись пропускается, отправляется `CacheStorageFailed`; `invalidate` и `clear` бросают ошибку |
 | Rate limiter | по `when_storage_down`, как circuit breaker; отправляет `RateLimiterStorageFailed` и `RateLimiterStorageRecovered` |

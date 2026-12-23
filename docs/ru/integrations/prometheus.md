@@ -65,7 +65,8 @@ llm_metrics = prometheus.PrometheusMetrics(
 
 С [общим circuit](redis.md#circuit-breaker) каждый процесс обновляет
 `circuit_state`, как только узнаёт о переходе из Redis, поэтому gauge показывает состояние
-circuit, а не одного процесса.
+circuit, а не одного процесса. Если circuit открылся в памяти, пока Redis был недоступен, значение
+исправляется на первом вызове после восстановления Redis.
 
 ## Примеры запросов
 

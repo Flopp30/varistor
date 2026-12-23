@@ -28,6 +28,7 @@ class CircuitSettings:
     trip: Trip
     recovery_time: float
     half_open_calls: int
+    probe_timeout: float = 60
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -50,6 +51,8 @@ class Permit:
             an older one.
         probe: The call is one of the `half_open_calls` probes.
         transition: The state change `circuit_acquire` made, if any.
+        state: State of the circuit after `circuit_acquire`; None if the storage does not
+            tell it, then the breaker cannot report the state after an outage.
     """
 
     allowed: bool
@@ -57,6 +60,7 @@ class Permit:
     generation: int = 0
     probe: bool = False
     transition: Transition | None = None
+    state: State | None = None
 
 
 class Circuit:
@@ -68,29 +72,41 @@ class Circuit:
         self._trip: TripState | None = None
         self._opened_at = 0.0
         self._isolated = False
-        self._probes = 0  # probes let through in this half-open generation
+        self._probes = 0  # places taken by probes in this half-open generation
+        self._probed_at = 0.0  # when the last probe started
         self._successes = 0
 
     def acquire(self, settings: CircuitSettings, now: float) -> Permit:
         transition = None
         if self.state == 'open':
             if self._isolated:
-                return Permit(allowed=False, retry_after=settings.recovery_time)
+                return Permit(
+                    allowed=False,
+                    retry_after=settings.recovery_time,
+                    state=self.state,
+                )
             reopen_at = self._opened_at + settings.recovery_time
             if now < reopen_at:
-                return Permit(allowed=False, retry_after=reopen_at - now)
+                return Permit(allowed=False, retry_after=reopen_at - now, state=self.state)
             transition = self._move('half_open', 'recovery_time_passed')
         if self.state == 'half_open':
+            if (
+                self._probes >= settings.half_open_calls
+                and now >= self._probed_at + settings.probe_timeout
+            ):
+                self._probes = self._successes  # the unfinished probes are lost
             if self._probes >= settings.half_open_calls:
-                return Permit(allowed=False, transition=transition)
+                return Permit(allowed=False, transition=transition, state=self.state)
             self._probes += 1
+            self._probed_at = now
             return Permit(
                 allowed=True,
                 generation=self.generation,
                 probe=True,
                 transition=transition,
+                state=self.state,
             )
-        return Permit(allowed=True, generation=self.generation)
+        return Permit(allowed=True, generation=self.generation, state=self.state)
 
     def record(
         self,
@@ -104,7 +120,8 @@ class Circuit:
             return None  # the state changed while the call ran
         if permit.probe:
             if result == 'ignored':
-                self._probes -= 1
+                if duration < settings.probe_timeout:  # a lost probe may hold no place
+                    self._probes -= 1
                 return None
             if result == 'failure':
                 return self._open(now, 'probe_failed')

@@ -35,8 +35,9 @@ class CircuitBreaker(BaseCircuitBreaker):
     """Reject calls while the resource fails; probe it again after `recovery_time`.
 
     Outcomes matching `on` are failures, other results are successes, other exceptions are
-    not counted. One instance per resource: it holds the state (in `storage`, by default
-    in memory).
+    not counted. A probe that runs for `probe_timeout` is taken for lost, e.g. its process
+    died, and another one may start; set it above the longest call. One instance per
+    resource: it holds the state (in `storage`, by default in memory).
     """
 
     def __init__(
@@ -47,6 +48,7 @@ class CircuitBreaker(BaseCircuitBreaker):
         trip: Trip | None = None,
         recovery_time: float = 30,
         half_open_calls: int = 1,
+        probe_timeout: float = 60,
         when_storage_down: WhenStorageDown = 'local',
         storage: CircuitBreakerStorage | None = None,
         events: Events | None = None,
@@ -62,6 +64,7 @@ class CircuitBreaker(BaseCircuitBreaker):
             trip=trip,
             recovery_time=recovery_time,
             half_open_calls=half_open_calls,
+            probe_timeout=probe_timeout,
             when_storage_down=when_storage_down,
             events=events,
             on_open=on_open,
@@ -104,7 +107,7 @@ class CircuitBreakerExecutor(BaseCircuitBreakerExecutor[CircuitBreaker]):
             offline = True
             permit = self._acquire_offline(ctx, start, exc)
         else:
-            self._storage_answered(ctx)
+            permit = self._storage_answered(ctx, permit)
         self._policy._apply(permit.transition, ctx)
         if not permit.allowed:
             self._reject(ctx, permit.retry_after)

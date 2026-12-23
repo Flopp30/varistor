@@ -323,6 +323,8 @@ def test_validation() -> None:
         sync.CircuitBreaker('api', recovery_time=0)
     with pytest.raises(ValueError, match='half_open_calls'):
         aio.CircuitBreaker('api', half_open_calls=0)
+    with pytest.raises(ValueError, match='probe_timeout'):
+        sync.CircuitBreaker('api', probe_timeout=0)
     with pytest.raises(ValueError, match='when_storage_down'):
         sync.CircuitBreaker('api', when_storage_down='ignore')  # type: ignore[arg-type]
 
@@ -381,7 +383,12 @@ def test_local_circuit_while_the_storage_is_down() -> None:
         CircuitOpened,
         CallRejected,
         CircuitStorageRecovered,
+        CircuitClosed,
     ]
+    closed = received[-1]
+    assert isinstance(closed, CircuitClosed)
+    assert (closed.reason, closed.origin) == ('storage_recovered', 'remote')
+    assert breaker.state == 'closed'
     assert len(failed) == 1  # once per outage
     assert isinstance(failed[0].outcome.exception, ConnectionError)
 
@@ -485,7 +492,10 @@ class AsyncFlakyStorage:
 
 async def test_async_local_circuit_while_the_storage_is_down() -> None:
     storage = AsyncFlakyStorage()
-    breaker = aio.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage)
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    breaker = aio.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage, events=events)
     pipeline = aio.Pipeline(circuit_breaker=breaker, backend=make_async_fake_backend())
 
     async def fail() -> None:
@@ -500,3 +510,103 @@ async def test_async_local_circuit_while_the_storage_is_down() -> None:
         await pipeline.call(work)
     storage.storage.down = False
     assert await pipeline.call(work) == 'ok'
+    assert [type(e) for e in received] == [
+        CircuitStorageFailed,
+        CircuitOpened,
+        CallRejected,
+        CircuitStorageRecovered,
+        CircuitClosed,
+    ]
+    assert breaker.state == 'closed'
+
+
+def test_unchanged_state_is_not_reported_after_an_outage() -> None:
+    storage = FlakyStorage()
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage, events=events)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend())
+    assert pipeline.call(ok) == 'ok'
+    storage.down = False
+    assert pipeline.call(ok) == 'ok'  # closed before, during and after the outage
+    storage.down = True
+    call_ignoring_errors(pipeline, broken)
+    storage.circuit_isolate('api')  # as if by another process
+    storage.down = False
+    with pytest.raises(VaristorCircuitOpenError):
+        pipeline.call(ok)  # open during and after the outage
+    assert [type(e) for e in received] == [
+        CircuitStorageFailed,
+        CircuitStorageRecovered,
+        CircuitStorageFailed,
+        CircuitOpened,
+        CircuitStorageRecovered,
+        CallRejected,
+    ]
+
+
+def test_storage_that_does_not_tell_its_state() -> None:
+    class SilentStorage(FlakyStorage):
+        def circuit_acquire(self, name: str, settings: CircuitSettings, now: float) -> Permit:
+            super().circuit_acquire(name, settings, now)
+            return Permit(allowed=True)
+
+    storage = SilentStorage()
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend())
+    call_ignoring_errors(pipeline, broken)
+    storage.down = False
+    assert pipeline.call(ok) == 'ok'
+    assert breaker.state == 'open'  # nothing to report
+
+
+def test_hung_probe_gives_way_to_another() -> None:
+    clock = FakeClock()
+    breaker = sync.CircuitBreaker('api', trip=TWO_IN_A_ROW, recovery_time=10, probe_timeout=30)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend(clock))
+    for _ in range(2):
+        call_ignoring_errors(pipeline, broken)
+    clock.advance(10)
+
+    def hung() -> str:
+        clock.advance(29)
+        with pytest.raises(VaristorCircuitOpenError):
+            pipeline.call(ok)
+        clock.advance(1)
+        assert pipeline.call(ok) == 'ok'  # another probe
+        return 'late'
+
+    assert pipeline.call(hung) == 'late'
+    assert breaker.state == 'closed'
+
+
+async def test_async_hung_probe_gives_way_to_another() -> None:
+    clock = FakeClock()
+    breaker = aio.CircuitBreaker(
+        'api',
+        trip=trip.consecutive(1),
+        recovery_time=10,
+        probe_timeout=30,
+    )
+    pipeline = aio.Pipeline(circuit_breaker=breaker, backend=make_async_fake_backend(clock))
+
+    async def fail() -> None:
+        raise ConnectionError
+
+    async def work() -> str:
+        return 'ok'
+
+    async def hung() -> str:
+        clock.advance(29)
+        with pytest.raises(VaristorCircuitOpenError):
+            await pipeline.call(work)
+        clock.advance(1)
+        assert await pipeline.call(work) == 'ok'
+        return 'late'
+
+    with pytest.raises(ConnectionError):
+        await pipeline.call(fail)
+    clock.advance(10)
+    assert await pipeline.call(hung) == 'late'
+    assert breaker.state == 'closed'
