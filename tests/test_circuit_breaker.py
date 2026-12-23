@@ -386,6 +386,57 @@ def test_local_circuit_while_the_storage_is_down() -> None:
     assert isinstance(failed[0].outcome.exception, ConnectionError)
 
 
+def test_local_probe_closes_the_local_circuit() -> None:
+    clock = FakeClock()
+    breaker = sync.CircuitBreaker(
+        'api',
+        trip=trip.consecutive(1),
+        recovery_time=10,
+        storage=FlakyStorage(),
+    )
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend(clock))
+    call_ignoring_errors(pipeline, broken)
+    states = [breaker.state]
+    clock.advance(10)
+    assert pipeline.call(ok) == 'ok'
+    states.append(breaker.state)
+    assert states == ['open', 'closed']
+
+
+def test_outcome_of_a_finished_outage_is_dropped() -> None:
+    storage = FlakyStorage()
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend())
+
+    def recovers_and_fails() -> str:
+        storage.down = False
+        pipeline.call(ok)
+        raise ConnectionError
+
+    call_ignoring_errors(pipeline, recovers_and_fails)  # let through by the local circuit
+    assert pipeline.call(ok) == 'ok'
+    storage.down = True
+    assert pipeline.call(ok) == 'ok'  # the next outage starts closed
+
+
+def test_late_outcome_does_not_end_the_outage() -> None:
+    storage = FlakyStorage()
+    storage.down = False
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend())
+
+    def outlives_the_start_of_an_outage() -> str:
+        storage.down = True
+        call_ignoring_errors(pipeline, broken)  # opens the local circuit
+        storage.down = False  # `circuit_record` of this call answers
+        return 'ok'
+
+    assert pipeline.call(outlives_the_start_of_an_outage) == 'ok'
+    storage.down = True
+    with pytest.raises(VaristorCircuitOpenError):
+        pipeline.call(ok)
+
+
 def test_allow_while_the_storage_is_down() -> None:
     breaker = sync.CircuitBreaker(
         'api',

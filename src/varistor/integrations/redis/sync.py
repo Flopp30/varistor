@@ -161,7 +161,12 @@ class RedisStorage:
             call = circuit_tripped_script(self.prefix, name, settings, permit)
         else:
             return None
-        transition = to_transition(self._circuit_script(call, now))
+        try:
+            reply = self._circuit_script(call, now)
+        except Exception:
+            self._local.moved(name, None)  # a kept permit would pass for an answer of Redis
+            raise
+        transition = to_transition(reply)
         self._local.moved(name, transition)
         return transition
 

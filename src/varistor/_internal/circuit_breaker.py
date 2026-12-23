@@ -170,17 +170,14 @@ class BaseCircuitBreakerExecutor(t.Generic[B]):
 
     def _record_offline(
         self,
-        ctx: BaseContext,
         now: float,
         permit: Permit,
         result: Result,
         duration: float,
-        exc: Exception,
     ) -> Transition | None:
-        """Count the outcome by `when_storage_down`: the storage failed to count it."""
-        self._storage_failed(ctx, exc)
+        """Count the outcome by `when_storage_down`; dropped if the outage is over."""
         policy = self._policy
-        if policy.when_storage_down != 'local':
+        if policy.when_storage_down != 'local' or not policy._storage_down:
             return None
         return policy._local.circuit_record(
             policy.name,
@@ -192,6 +189,7 @@ class BaseCircuitBreakerExecutor(t.Generic[B]):
         )
 
     def _storage_answered(self, ctx: BaseContext) -> None:
+        """End the outage; only for `circuit_acquire`: a record may not reach the storage."""
         policy = self._policy
         if not policy._storage_down:
             return

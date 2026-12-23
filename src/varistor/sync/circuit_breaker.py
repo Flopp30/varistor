@@ -93,6 +93,7 @@ class CircuitBreakerExecutor(BaseCircuitBreakerExecutor[CircuitBreaker]):
 
     def __call__(self, ctx: Context, call_next: Callable[[Context], t.Any]) -> t.Any:
         start = ctx.backend.now()
+        offline = False
         try:
             permit = self._policy.storage.circuit_acquire(
                 self._policy.name,
@@ -100,6 +101,7 @@ class CircuitBreakerExecutor(BaseCircuitBreakerExecutor[CircuitBreaker]):
                 start,
             )
         except Exception as exc:
+            offline = True
             permit = self._acquire_offline(ctx, start, exc)
         else:
             self._storage_answered(ctx)
@@ -109,24 +111,36 @@ class CircuitBreakerExecutor(BaseCircuitBreakerExecutor[CircuitBreaker]):
         try:
             outcome = capture(lambda: call_next(ctx))
         except BaseException:
-            self._record(ctx, permit, start, 'ignored')
+            self._record(ctx, permit, start, 'ignored', offline)
             raise
-        self._record(ctx, permit, start, self._policy.classify(outcome))
+        self._record(ctx, permit, start, self._policy.classify(outcome), offline)
         return outcome.unwrap()
 
-    def _record(self, ctx: Context, permit: Permit, start: float, result: Result) -> None:
+    def _record(
+        self,
+        ctx: Context,
+        permit: Permit,
+        start: float,
+        result: Result,
+        offline: bool,
+    ) -> None:
+        """Count the outcome where the permit came from: the storage or, `offline`, this process."""
         end = ctx.backend.now()
-        try:
-            transition = self._policy.storage.circuit_record(
-                self._policy.name,
-                self._policy.settings,
-                end,
-                permit,
-                result,
-                end - start,
-            )
-        except Exception as exc:
-            transition = self._record_offline(ctx, end, permit, result, end - start, exc)
+        if offline:
+            transition = self._record_offline(end, permit, result, end - start)
         else:
-            self._storage_answered(ctx)
+            try:
+                transition = self._policy.storage.circuit_record(
+                    self._policy.name,
+                    self._policy.settings,
+                    end,
+                    permit,
+                    result,
+                    end - start,
+                )
+            except Exception as exc:
+                self._storage_failed(ctx, exc)
+                # the generation and the probe of the permit mean nothing to the local circuit
+                permit = Permit(allowed=True)
+                transition = self._record_offline(end, permit, result, end - start)
         self._policy._apply(transition, ctx)

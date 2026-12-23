@@ -9,11 +9,22 @@ import redis
 import redis.asyncio
 import redis.asyncio.sentinel
 
+from tests.factories import make_async_fake_backend, make_fake_backend
+from varistor import aio, sync
 from varistor._internal.circuit import CircuitSettings, Permit
-from varistor.errors import VaristorStorageUnavailableError
+from varistor.errors import VaristorCircuitOpenError, VaristorStorageUnavailableError
+from varistor.events import (
+    CallRejected,
+    CircuitOpened,
+    CircuitStorageFailed,
+    CircuitStorageRecovered,
+    Event,
+    Events,
+)
 from varistor.integrations.redis import aio as redis_aio
 from varistor.integrations.redis import sync as redis_sync
 from varistor.strategies import trip
+from varistor.testing import FakeClock
 
 URL = 'redis://localhost:1/0'
 
@@ -142,3 +153,145 @@ async def test_async_circuit_fails_at_once_after_a_failure() -> None:
     with pytest.raises(VaristorStorageUnavailableError):
         await storage.circuit_acquire('a', SETTINGS, 4)
     await storage.close()
+
+
+# CIRCUIT_ACQUIRE reply: a closed circuit of generation 4
+CLOSED_REPLY = [1, b'0', 4, 0, b'', b'', b'closed', b'']
+
+
+def test_local_circuit_opens_while_redis_is_down() -> None:
+    storage = redis_sync.RedisStorage.from_url(URL)
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(3), storage=storage)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, events=events, backend=make_fake_backend())
+    calls: list[str] = []
+
+    def service() -> None:
+        calls.append('call')
+        raise TimeoutError
+
+    for _ in range(3):
+        with pytest.raises(TimeoutError):
+            pipeline.call(service)
+    with pytest.raises(VaristorCircuitOpenError):
+        pipeline.call(service)
+    assert len(calls) == 3
+    assert [type(e) for e in received] == [CircuitStorageFailed, CircuitOpened, CallRejected]
+
+
+async def test_async_local_circuit_opens_while_redis_is_down() -> None:
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    calls: list[str] = []
+
+    async def service() -> None:
+        calls.append('call')
+        raise TimeoutError
+
+    async with redis_aio.RedisStorage.from_url(URL) as storage:
+        breaker = aio.CircuitBreaker('api', trip=trip.consecutive(3), storage=storage)
+        pipeline = aio.Pipeline(
+            circuit_breaker=breaker,
+            events=events,
+            backend=make_async_fake_backend(),
+        )
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                await pipeline.call(service)
+        with pytest.raises(VaristorCircuitOpenError):
+            await pipeline.call(service)
+    assert len(calls) == 3
+    assert [type(e) for e in received] == [CircuitStorageFailed, CircuitOpened, CallRejected]
+
+
+def test_allow_reports_one_outage_while_redis_is_down() -> None:
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    breaker = sync.CircuitBreaker(
+        'api',
+        trip=trip.consecutive(5),
+        when_storage_down='allow',
+        storage=redis_sync.RedisStorage.from_url(URL),
+    )
+    pipeline = sync.Pipeline(circuit_breaker=breaker, events=events, backend=make_fake_backend())
+
+    def service() -> None:
+        raise TimeoutError
+
+    for _ in range(3):
+        with pytest.raises(TimeoutError):
+            pipeline.call(service)
+    assert [type(e) for e in received] == [CircuitStorageFailed]
+
+
+def test_kept_permit_is_not_an_answer_of_redis() -> None:
+    storage = redis_sync.RedisStorage.from_url(URL)
+    clock = FakeClock()
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(2), storage=storage)
+    pipeline = sync.Pipeline(
+        circuit_breaker=breaker,
+        events=events,
+        backend=make_fake_backend(clock),
+    )
+
+    def service() -> None:
+        raise TimeoutError
+
+    with mock.patch.object(storage.client, 'evalsha') as evalsha:
+        # Redis answers once and fails when the second failure has to open the circuit
+        evalsha.side_effect = [CLOSED_REPLY, redis.ConnectionError]
+        for _ in range(3):  # the outcome Redis did not take is the first of the local circuit
+            with pytest.raises(TimeoutError):
+                pipeline.call(service)
+        with pytest.raises(VaristorCircuitOpenError):
+            pipeline.call(service)
+        assert [type(e) for e in received] == [CircuitStorageFailed, CircuitOpened, CallRejected]
+        received.clear()
+        clock.advance(1)  # retry_interval
+        evalsha.side_effect = [CLOSED_REPLY]
+        with pytest.raises(TimeoutError):
+            pipeline.call(service)
+    assert [type(e) for e in received] == [CircuitStorageRecovered]
+
+
+async def test_async_kept_permit_is_not_an_answer_of_redis() -> None:
+    clock = FakeClock()
+    received: list[Event] = []
+    events = Events()
+    events.subscribe(Event, received.append)
+
+    async def service() -> None:
+        raise TimeoutError
+
+    async with redis_aio.RedisStorage.from_url(URL) as storage:
+        breaker = aio.CircuitBreaker('api', trip=trip.consecutive(2), storage=storage)
+        pipeline = aio.Pipeline(
+            circuit_breaker=breaker,
+            events=events,
+            backend=make_async_fake_backend(clock),
+        )
+        with mock.patch.object(storage.client, 'evalsha', new_callable=mock.AsyncMock) as evalsha:
+            evalsha.side_effect = [CLOSED_REPLY, redis.ConnectionError]
+            for _ in range(3):
+                with pytest.raises(TimeoutError):
+                    await pipeline.call(service)
+            with pytest.raises(VaristorCircuitOpenError):
+                await pipeline.call(service)
+            assert [type(e) for e in received] == [
+                CircuitStorageFailed,
+                CircuitOpened,
+                CallRejected,
+            ]
+            received.clear()
+            clock.advance(1)
+            evalsha.side_effect = [CLOSED_REPLY]
+            with pytest.raises(TimeoutError):
+                await pipeline.call(service)
+    assert [type(e) for e in received] == [CircuitStorageRecovered]
