@@ -25,6 +25,7 @@ pipelines that call it.
 | `trip` | `trip.failure_rate(0.5)` | when to open the circuit |
 | `recovery_time` | `30` | seconds the circuit stays open before probing |
 | `half_open_calls` | `1` | probes that must succeed to close the circuit |
+| `probe_timeout` | `60` | seconds after which an unfinished probe is taken for lost; see [Lost probes](#lost-probes) |
 | `storage` | in memory | where the state lives; see [Shared state](#shared-state) |
 | `when_storage_down` | `'local'` | what to do when the storage fails |
 | `events`, `on_open`, `on_half_open`, `on_close`, `on_reject`, `on_storage_error` | — | see [Events](#events) |
@@ -47,6 +48,21 @@ closed ──trip fires──▶ open ──recovery_time──▶ half_open ─
   succeed — the circuit closes; one fails — it opens again.
 
 `breaker.state` returns the last state known to the instance and does not read the storage.
+
+### Lost probes
+
+A probe takes one of the `half_open_calls` places until it finishes, however long `recovery_time`
+is. If its process dies or the call hangs, the place would stay taken forever, so `probe_timeout`
+seconds after the last probe started, unfinished probes are taken for lost and another call may
+probe. The circuit stays half-open meanwhile, and a late outcome of a lost probe still counts.
+
+Set `probe_timeout` above the longest call, e.g. above its timeout: with a smaller value extra
+probes reach the resource while the first one runs. With a larger one, calls are rejected longer
+after a process died during a probe.
+
+```python
+breaker = aio.CircuitBreaker('llm', recovery_time=30, probe_timeout=330)  # calls take up to 300 s
+```
 
 ## When to open
 
@@ -94,6 +110,10 @@ If the storage fails, `when_storage_down` decides:
 | `'allow'` | let every call through |
 | `'reject'` | reject every call |
 
+On the first call the storage answers, the breaker takes the state of the storage. If it differs
+from the last reported one, e.g. the circuit opened in memory and is closed in Redis, the breaker
+emits the event of the new state with `reason='storage_recovered'` after `CircuitStorageRecovered`.
+
 ## Events
 
 | Event | When | Fields |
@@ -106,6 +126,9 @@ If the storage fails, `when_storage_down` decides:
 | `CircuitStorageRecovered` | the storage answers again | — |
 
 `reason` says why the state changed: `tripped`, `recovery_time_passed`, `probes_succeeded`,
-`probe_failed`, `isolated`, `reset`, or `expired` (the shared state expired). `origin` is `local`
-when this process changed the state, and `remote` when it learned the change from the shared
-storage.
+`probe_failed`, `isolated`, `reset`, `expired` (the shared state expired), or `storage_recovered`
+(the state of the storage after an outage). `origin` is `local` when this process changed the
+state, and `remote` when it learned the change from the shared storage.
+
+`CircuitStorageFailed` and `CircuitStorageRecovered` come once per outage from each breaker: ten
+breakers on one storage report ten failures, each with its own `policy`.

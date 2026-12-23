@@ -12,17 +12,24 @@ import time
 import typing as t
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from unittest import mock
 
+import prometheus_client
 import pytest
+import redis
 
+from tests.factories import make_async_fake_backend, make_fake_backend
 from varistor import aio, sync
 from varistor._internal.circuit import CircuitSettings, Result, Transition
 from varistor._internal.sentinel import MISSING
 from varistor.errors import VaristorCircuitOpenError, VaristorRateLimitedError
 from varistor.events import CacheStorageFailed, CircuitClosed, CircuitEvent, CircuitOpened, Events
+from varistor.integrations.prometheus import aio as prometheus_aio
+from varistor.integrations.prometheus import sync as prometheus_sync
 from varistor.integrations.redis import aio as redis_aio
 from varistor.integrations.redis import sync as redis_sync
 from varistor.strategies import Rate, rate, trip
+from varistor.testing import FakeClock
 
 URL = os.environ.get('VARISTOR_REDIS_URL', '')
 
@@ -35,6 +42,12 @@ TWO_PER_MINUTE = rate.token_bucket(2, per=60)
 
 TWO_IN_A_ROW = CircuitSettings(trip=trip.consecutive(2), recovery_time=60, half_open_calls=1)
 FAST_RECOVERY = CircuitSettings(trip=trip.consecutive(1), recovery_time=0.05, half_open_calls=2)
+SHORT_PROBES = CircuitSettings(
+    trip=trip.consecutive(1),
+    recovery_time=0.05,
+    half_open_calls=1,
+    probe_timeout=0.1,
+)
 EVERY_CALL = redis_sync.CircuitOptions(sync_interval=None)  # read Redis on each acquire
 OPENED = Transition(state='open', reason='tripped')
 
@@ -477,19 +490,19 @@ def test_keys_expire_unless_isolated(
     storage: redis_sync.RedisStorage,
 ) -> None:
     key = f'{storage.prefix}:cb:a'
-    assert call(storage, FAST_RECOVERY, 'failure') == OPENED
-    assert 50 < storage.client.pttl(key) <= 100  # renewed by calls: twice recovery_time
+    assert call(storage, SHORT_PROBES, 'failure') == OPENED
+    assert 150 < storage.client.pttl(key) <= 200  # renewed by calls: twice probe_timeout
     time.sleep(0.06)
-    assert storage.circuit_acquire('a', FAST_RECOVERY, 0).probe
-    assert 0 < storage.client.pttl(key) <= 50  # half-open: frees probes of dead processes
-    time.sleep(0.06)
+    assert storage.circuit_acquire('a', SHORT_PROBES, 0).probe
+    assert 150 < storage.client.pttl(key) <= 200  # half-open: the same
+    time.sleep(0.21)
     assert not storage.client.exists(key)  # expired: closed
-    assert storage.circuit_acquire('a', FAST_RECOVERY, 0).allowed
+    assert storage.circuit_acquire('a', SHORT_PROBES, 0).allowed
     storage.circuit_isolate('a')
-    storage.circuit_acquire('a', FAST_RECOVERY, 0)
+    storage.circuit_acquire('a', SHORT_PROBES, 0)
     assert storage.client.pttl(key) == -1  # isolated: until reset
-    assert storage.circuit_reset('a', FAST_RECOVERY) == Transition(state='closed', reason='reset')
-    assert 50 < storage.client.pttl(key) <= 100  # closed, keeps its generation
+    assert storage.circuit_reset('a', SHORT_PROBES) == Transition(state='closed', reason='reset')
+    assert 150 < storage.client.pttl(key) <= 200  # closed, keeps its generation
 
 
 def test_key_outlives_the_longest_window(
@@ -499,6 +512,7 @@ def test_key_outlives_the_longest_window(
         trip=trip.consecutive(5) | trip.failure_rate(1, window=60, min_calls=1),
         recovery_time=1,
         half_open_calls=1,
+        probe_timeout=1,
     )
     assert call(storage, settings, 'failure') == OPENED
     assert 59_000 < storage.client.pttl(f'{storage.prefix}:cb:a') <= 60_000
@@ -548,3 +562,193 @@ def test_an_expired_circuit_closes_for_others(storage: redis_sync.RedisStorage) 
             reason='expired',
             origin='remote',
         )
+
+
+def test_probe_longer_than_recovery_time_keeps_the_circuit_half_open(
+    storage: redis_sync.RedisStorage,
+) -> None:
+    breaker = sync.CircuitBreaker(
+        'api',
+        trip=trip.consecutive(1),
+        recovery_time=0.05,
+        storage=storage,
+    )
+    calls: list[str] = []
+
+    @breaker
+    def fail() -> None:
+        calls.append('fail')
+        raise ConnectionError
+
+    @breaker
+    def slow_probe() -> None:
+        time.sleep(0.15)
+        with pytest.raises(VaristorCircuitOpenError):
+            fail()  # the probe still runs: no other call may pass
+        raise ConnectionError
+
+    with pytest.raises(ConnectionError):
+        fail()
+    time.sleep(0.06)
+    with pytest.raises(ConnectionError):
+        slow_probe()
+    assert breaker.state == 'open'  # the failure of the probe counts
+    with pytest.raises(VaristorCircuitOpenError):
+        fail()
+    assert calls == ['fail']
+
+
+async def test_async_probe_longer_than_recovery_time_keeps_the_circuit_half_open(
+    async_storage: redis_aio.RedisStorage,
+) -> None:
+    breaker = aio.CircuitBreaker(
+        'api',
+        trip=trip.consecutive(1),
+        recovery_time=0.05,
+        storage=async_storage,
+    )
+    calls: list[str] = []
+
+    @breaker
+    async def fail() -> None:
+        calls.append('fail')
+        raise ConnectionError
+
+    @breaker
+    async def slow_probe() -> None:
+        await asyncio.sleep(0.15)
+        raise ConnectionError
+
+    with pytest.raises(ConnectionError):
+        await fail()
+    await asyncio.sleep(0.06)
+    probe = asyncio.create_task(slow_probe())
+    await asyncio.sleep(0.1)
+    with pytest.raises(VaristorCircuitOpenError):
+        await fail()  # the probe still runs: no other call may pass
+    with pytest.raises(ConnectionError):
+        await probe
+    assert breaker.state == 'open'  # the failure of the probe counts
+    with pytest.raises(VaristorCircuitOpenError):
+        await fail()
+    assert calls == ['fail']
+
+
+def test_lost_probe_gives_way_to_another(storage: redis_sync.RedisStorage) -> None:
+    with redis_sync.RedisStorage.from_url(URL, prefix=storage.prefix) as other:
+        assert call(storage, SHORT_PROBES, 'failure') == OPENED
+        time.sleep(0.06)
+        lost = storage.circuit_acquire('a', SHORT_PROBES, 0)  # its process dies
+        assert lost.probe
+        time.sleep(0.06)
+        assert not other.circuit_acquire('a', SHORT_PROBES, 0).allowed
+        time.sleep(0.05)
+        probe = other.circuit_acquire('a', SHORT_PROBES, 0)
+        assert (probe.allowed, probe.probe, probe.state) == (True, True, 'half_open')
+        # the lost probe holds no place any more: it has none to free
+        assert storage.circuit_record('a', SHORT_PROBES, 0, lost, 'ignored', 0.11) is None
+        assert not other.circuit_acquire('a', SHORT_PROBES, 0).allowed
+        # an outcome that comes late still counts
+        opened = storage.circuit_record('a', SHORT_PROBES, 0, lost, 'failure', 0.11)
+        assert opened == Transition(state='open', reason='probe_failed')
+
+
+def test_state_is_reported_after_an_outage(storage: redis_sync.RedisStorage) -> None:
+    registry = prometheus_client.CollectorRegistry()
+    events = Events()
+    seen: list[CircuitEvent] = []
+    events.subscribe(CircuitEvent, seen.append)
+    prometheus_sync.instrument(events, prometheus_sync.PrometheusMetrics(registry=registry))
+    clock = FakeClock()
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage)
+    pipeline = sync.Pipeline(
+        circuit_breaker=breaker,
+        events=events,
+        backend=make_fake_backend(clock),
+    )
+
+    def fail() -> None:
+        raise ConnectionError
+
+    def work() -> str:
+        return 'ok'
+
+    def gauge() -> float | None:
+        return registry.get_sample_value('varistor_circuit_state', {'policy': 'api'})
+
+    assert pipeline.call(work) == 'ok'
+    clock.advance(1)  # sync_interval: read Redis again
+    with mock.patch.object(storage.client, 'evalsha', side_effect=redis.ConnectionError):
+        with pytest.raises(ConnectionError):
+            pipeline.call(fail)
+        assert gauge() == 2
+    clock.advance(1)  # retry_interval
+    assert pipeline.call(work) == 'ok'
+    assert gauge() == 0
+    assert [(type(event), event.reason, event.origin) for event in seen] == [
+        (CircuitOpened, 'tripped', 'local'),
+        (CircuitClosed, 'storage_recovered', 'remote'),
+    ]
+
+
+async def test_async_state_is_reported_after_an_outage(
+    async_storage: redis_aio.RedisStorage,
+) -> None:
+    registry = prometheus_client.CollectorRegistry()
+    events = Events()
+    prometheus_aio.instrument(events, prometheus_aio.PrometheusMetrics(registry=registry))
+    clock = FakeClock()
+    breaker = aio.CircuitBreaker('api', trip=trip.consecutive(1), storage=async_storage)
+    pipeline = aio.Pipeline(
+        circuit_breaker=breaker,
+        events=events,
+        backend=make_async_fake_backend(clock),
+    )
+
+    async def fail() -> None:
+        raise ConnectionError
+
+    async def work() -> str:
+        return 'ok'
+
+    def gauge() -> float | None:
+        return registry.get_sample_value('varistor_circuit_state', {'policy': 'api'})
+
+    assert await pipeline.call(work) == 'ok'
+    clock.advance(1)
+    with mock.patch.object(async_storage.client, 'evalsha', side_effect=redis.ConnectionError):
+        with pytest.raises(ConnectionError):
+            await pipeline.call(fail)
+        assert gauge() == 2
+    clock.advance(1)
+    assert await pipeline.call(work) == 'ok'
+    assert gauge() == 0
+
+
+def test_circuit_open_before_and_after_an_outage_is_reported_once(
+    storage: redis_sync.RedisStorage,
+) -> None:
+    events = Events()
+    seen: list[CircuitEvent] = []
+    events.subscribe(CircuitEvent, seen.append)
+    clock = FakeClock()
+    breaker = sync.CircuitBreaker('api', trip=trip.consecutive(1), storage=storage, events=events)
+    pipeline = sync.Pipeline(circuit_breaker=breaker, backend=make_fake_backend(clock))
+
+    def fail() -> None:
+        raise ConnectionError
+
+    def work() -> str:
+        return 'ok'
+
+    with (
+        mock.patch.object(storage.client, 'evalsha', side_effect=redis.ConnectionError),
+        pytest.raises(ConnectionError),
+    ):
+        pipeline.call(fail)
+    with redis_sync.RedisStorage.from_url(URL, prefix=storage.prefix) as other:
+        assert other.circuit_isolate('api') is not None
+    clock.advance(1)
+    with pytest.raises(VaristorCircuitOpenError):
+        pipeline.call(work)
+    assert [(type(event), event.reason) for event in seen] == [(CircuitOpened, 'tripped')]

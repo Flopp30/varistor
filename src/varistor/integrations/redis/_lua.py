@@ -137,8 +137,8 @@ return string.format('%.17g', wait)
 
 # Circuit breaker: Redis keeps the state, each process counts its own window (`LocalCircuits`).
 # One hash per breaker; KEYS: the hash, ARGV[1]: time to live in ms (`expiry`). Every call
-# renews it, an expired key is a closed circuit; half-open lives recovery_time after its last
-# probe, isolated has none. Transitions come back as {state, reason}, {'', ''} for none.
+# renews it, an expired key is a closed circuit; isolated has none. Transitions come back as
+# {state, reason}, {'', ''} for none.
 _CIRCUIT = """
 local key, ttl = KEYS[1], ARGV[1]
 local function get(field, default)
@@ -154,7 +154,7 @@ local function move(to, reason)
     generation = generation + 1
     redis.call('DEL', key)
     redis.call('HSET', key, 'state', state, 'generation', generation, 'reason', reason)
-    if ttl and to ~= 'half_open' then
+    if ttl then
         redis.call('PEXPIRE', key, ttl)
     end
 end
@@ -165,14 +165,15 @@ local function open(reason)
 end
 """
 
-# ARGV: time to live, recovery_time, half_open_calls. Returns {allowed, retry_after,
-# generation, probe, transition state, transition reason, state, reason of that state};
-# the reason is '' for a closed circuit without a key.
+# ARGV: time to live, recovery_time, half_open_calls, probe_timeout. Returns {allowed,
+# retry_after, generation, probe, transition state, transition reason, state, reason of that
+# state}; the reason is '' for a closed circuit without a key.
 CIRCUIT_ACQUIRE = (
     _NOW
     + _CIRCUIT
     + """
 local recovery_time, half_open_calls = tonumber(ARGV[2]), tonumber(ARGV[3])
+local probe_timeout = tonumber(ARGV[4])
 local moved = {'', ''}
 if state == 'open' then
     -- isolated: open until reset()
@@ -188,23 +189,27 @@ if state == 'open' then
     move('half_open', 'recovery_time_passed')
     moved = {'half_open', 'recovery_time_passed'}
 end
+redis.call('PEXPIRE', key, ttl)
 if state == 'half_open' then
     -- probes are counted here, so the limit holds for every process
     local probes = tonumber(get('probes', '0'))
+    -- unfinished probes are lost, e.g. their processes died: only the successful ones count
+    local lost_at = tonumber(get('probed_at', '0')) + probe_timeout
+    if probes >= half_open_calls and now >= lost_at then
+        probes = tonumber(get('successes', '0'))
+    end
     if probes >= half_open_calls then
         return {0, '0', 0, 0, moved[1], moved[2], state, get('reason', '')}
     end
-    redis.call('HSET', key, 'probes', probes + 1)
-    redis.call('PEXPIRE', key, math.ceil(recovery_time * 1000))
+    redis.call('HSET', key, 'probes', probes + 1, 'probed_at', string.format('%.17g', now))
     return {1, '0', generation, 1, moved[1], moved[2], state, get('reason', '')}
 end
-redis.call('PEXPIRE', key, ttl)
 return {1, '0', generation, 0, '', '', state, get('reason', '')}
 """
 )
 
-# Outcome of a probe. ARGV: time to live, half_open_calls, permit generation, result.
-# Returns the transition.
+# Outcome of a probe. ARGV: time to live, half_open_calls, permit generation, result, 1 if the
+# probe ran for probe_timeout or longer. Returns the transition.
 CIRCUIT_PROBED = (
     _NOW
     + _CIRCUIT
@@ -214,9 +219,11 @@ local half_open_calls, permit_generation, result = tonumber(ARGV[2]), tonumber(A
 if permit_generation ~= generation then
     return {'', ''}
 end
--- an ignored probe frees its place for another one
+-- an ignored probe frees its place for another one; a lost probe may hold no place
 if result == 'ignored' then
-    redis.call('HINCRBY', key, 'probes', -1)
+    if ARGV[5] == '0' then
+        redis.call('HINCRBY', key, 'probes', -1)
+    end
     return {'', ''}
 end
 if result == 'failure' then

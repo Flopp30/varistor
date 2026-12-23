@@ -95,14 +95,15 @@ class LocalCircuits:
         """
         # the permit, the transition this acquire made, the current state and its reason
         allowed, retry_after, generation, probe, moved_to, moved_by, state, reason = reply
+        state, reason = state.decode(), reason.decode()
         permit = Permit(
             allowed=allowed == 1,
             retry_after=float(retry_after),
             generation=generation,
             probe=probe == 1,
             transition=to_transition([moved_to, moved_by]),
+            state=state,
         )
-        state, reason = state.decode(), reason.decode()
         interval = self.sync_interval
         with self._lock:
             circuit = self._circuits.setdefault(name, LocalCircuit())
@@ -158,15 +159,24 @@ def circuit_key(prefix: str, name: str) -> str:
 
 
 def expiry(settings: CircuitSettings) -> int:
-    """Time to live of a circuit key in ms: twice recovery_time, at least the longest window."""
-    return math.ceil(max(2 * settings.recovery_time, settings.trip.longest_window()) * 1000)
+    """Time to live of a circuit key in ms.
+
+    Twice recovery_time or probe_timeout, at least the longest window.
+    """
+    pause = max(settings.recovery_time, settings.probe_timeout)
+    return math.ceil(max(2 * pause, settings.trip.longest_window()) * 1000)
 
 
 def circuit_acquire_script(prefix: str, name: str, settings: CircuitSettings) -> ScriptCall:
     return ScriptCall(
         lua.CIRCUIT_ACQUIRE,
         [circuit_key(prefix, name)],
-        [expiry(settings), settings.recovery_time, settings.half_open_calls],
+        [
+            expiry(settings),
+            settings.recovery_time,
+            settings.half_open_calls,
+            settings.probe_timeout,
+        ],
     )
 
 
@@ -176,11 +186,18 @@ def circuit_probed_script(
     settings: CircuitSettings,
     permit: Permit,
     result: Result,
+    duration: float,
 ) -> ScriptCall:
     return ScriptCall(
         lua.CIRCUIT_PROBED,
         [circuit_key(prefix, name)],
-        [expiry(settings), settings.half_open_calls, permit.generation, result],
+        [
+            expiry(settings),
+            settings.half_open_calls,
+            permit.generation,
+            result,
+            int(duration >= settings.probe_timeout),
+        ],
     )
 
 

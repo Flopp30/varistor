@@ -65,7 +65,8 @@ processes.
 
 With a [shared circuit](redis.md#circuit-breaker), every process sets
 `circuit_state` as soon as it learns about a transition from Redis, so the gauge shows the state
-of the circuit, not of one process.
+of the circuit, not of one process. A circuit opened in memory while Redis was down is corrected on
+the first call after Redis is back.
 
 ## Example queries
 

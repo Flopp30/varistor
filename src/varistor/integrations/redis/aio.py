@@ -156,7 +156,7 @@ class RedisStorage:
         window trips, the circuit opens for every process.
         """
         if permit.probe:
-            call = circuit_probed_script(self.prefix, name, settings, permit, result)
+            call = circuit_probed_script(self.prefix, name, settings, permit, result, duration)
         elif self._local.tripped(name, settings, now, permit, result, duration):
             call = circuit_tripped_script(self.prefix, name, settings, permit)
         else:
