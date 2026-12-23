@@ -167,3 +167,69 @@ def test_instrument_per_pipeline_counts_once(registry: prometheus_client.Collect
     operation = f'{fetch.__module__}.{fetch.__qualname__}'
     labels = {'policy': 'retry', 'operation': operation, 'event': 'RetryAttempted'}
     assert registry.get_sample_value('varistor_events_total', labels) == 2
+
+
+def bucket_bounds(registry: prometheus_client.CollectorRegistry, histogram: str) -> list[float]:
+    return [
+        float(sample.labels['le'])
+        for metric in registry.collect()
+        if metric.name == histogram
+        for sample in metric.samples
+        if sample.name == f'{histogram}_bucket'
+    ]
+
+
+def test_buckets_per_prefix_in_one_registry(
+    registry: prometheus_client.CollectorRegistry,
+) -> None:
+    clock = FakeClock()
+    llm = prometheus_sync.PrometheusMetrics(
+        registry=registry,
+        prefix='llm',
+        operation_buckets=(60, 300, 600),
+        attempt_buckets=[30, 270],
+    )
+    billing = prometheus_sync.PrometheusMetrics(
+        registry=registry,
+        prefix='billing',
+        operation_buckets=(1, 5),
+        attempt_buckets=(0.5, 2),
+    )
+
+    def fetch() -> None:
+        clock.advance(200)
+
+    for metrics in (llm, billing):
+        sync.Pipeline(
+            middleware=[prometheus_sync.instrument(Events(), metrics)],
+            backend=make_fake_backend(clock),
+        ).call(fetch)
+
+    inf = float('inf')
+    assert bucket_bounds(registry, 'llm_operation_duration_seconds') == [60, 300, 600, inf]
+    assert bucket_bounds(registry, 'llm_attempt_duration_seconds') == [30, 270, inf]
+    assert bucket_bounds(registry, 'billing_operation_duration_seconds') == [1, 5, inf]
+    assert bucket_bounds(registry, 'billing_attempt_duration_seconds') == [0.5, 2, inf]
+
+    labels = {
+        'operation': f'{fetch.__module__}.{fetch.__qualname__}',
+        'outcome': 'success',
+    }
+
+    def count(histogram: str, le: str) -> float | None:
+        return registry.get_sample_value(f'{histogram}_bucket', {**labels, 'le': le})
+
+    assert count('llm_operation_duration_seconds', '60.0') == 0
+    assert count('llm_operation_duration_seconds', '300.0') == 1
+    assert count('billing_operation_duration_seconds', '5.0') == 0
+    assert count('billing_operation_duration_seconds', '+Inf') == 1
+
+
+def test_default_buckets(registry: prometheus_client.CollectorRegistry) -> None:
+    metrics = prometheus_sync.PrometheusMetrics(registry=registry, attempt_buckets=(30, 270))
+    metrics.operation_duration.labels('op', 'success')
+    metrics.attempt_duration.labels('op', 'success')
+
+    default = list(prometheus_client.Histogram.DEFAULT_BUCKETS)
+    assert bucket_bounds(registry, 'varistor_operation_duration_seconds') == default
+    assert bucket_bounds(registry, 'varistor_attempt_duration_seconds') == [30, 270, float('inf')]

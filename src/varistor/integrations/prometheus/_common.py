@@ -5,6 +5,7 @@ multiprocess mode by `PROMETHEUS_MULTIPROC_DIR` on import, which the application
 """
 
 import typing as t
+from collections.abc import Sequence
 
 from varistor.events import CircuitClosed, CircuitEvent, CircuitHalfOpened, CircuitOpened, Event
 
@@ -32,12 +33,17 @@ class PrometheusMetrics:
         *,
         registry: t.Any = None,
         prefix: str = 'varistor',
+        operation_buckets: Sequence[float] | None = None,
+        attempt_buckets: Sequence[float] | None = None,
     ) -> None:
         """Register the metrics in `registry`.
 
         Args:
             registry: Registry of the metrics; the default one if None.
             prefix: Start of every metric name, e.g. `varistor_events_total`.
+            operation_buckets: Upper bounds of `operation_duration` buckets in seconds,
+                ascending; the default buckets of `prometheus_client` (up to 10 s) if None.
+            attempt_buckets: The same for `attempt_duration`.
         """
         try:
             import prometheus_client  # here, not on import: see the module docstring
@@ -47,17 +53,20 @@ class PrometheusMetrics:
 
         if registry is None:
             registry = prometheus_client.REGISTRY
+        default_buckets = prometheus_client.Histogram.DEFAULT_BUCKETS
         common: dict[str, t.Any] = {'namespace': prefix, 'registry': registry}
         self.operation_duration = prometheus_client.Histogram(
             'operation_duration_seconds',
             'Duration of calls through varistor pipelines, retries and pauses included.',
             ['operation', 'outcome'],
+            buckets=default_buckets if operation_buckets is None else operation_buckets,
             **common,
         )
         self.attempt_duration = prometheus_client.Histogram(
             'attempt_duration_seconds',
             'Duration of single attempts of calls through varistor pipelines.',
             ['operation', 'outcome'],
+            buckets=default_buckets if attempt_buckets is None else attempt_buckets,
             **common,
         )
         self.events = prometheus_client.Counter(
